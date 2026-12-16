@@ -121,3 +121,31 @@ test('paired but connect service never appears → "paired" with guidance', asyn
     fake.cleanup();
   }
 });
+
+test('connect timing out after a successful pairing → "paired", not "failed"', async () => {
+  const fake = makeFake({ pair: { '192.168.1.10:42761': { secret: '482913', guid: GUID, connectEndpoint: '192.168.1.10:37123' } } });
+  const browser = new MdnsBrowser(fake.client, { intervalMs: 20, systemResolver: false });
+  fake.client.connect = async () => { throw new Error('adb connect timed out'); };
+  try {
+    const r = await pairWithCode(fake.client, browser, '192.168.1.10:42761', '482913', { connectTimeoutMs: 3000 });
+    assert.equal(r.state, 'paired');
+    assert.equal(r.guid, GUID);
+    assert.match(r.message, /timed out/);
+  } finally {
+    browser.dispose();
+    fake.cleanup();
+  }
+});
+
+test('QR pairing cancelled during the mDNS check → "cancelled"', async () => {
+  const fake = makeFake({ delayMs: { mdns: 300 } });
+  const browser = new MdnsBrowser(fake.client, { systemResolver: false });
+  try {
+    const s = new QrPairingSession(fake.client, browser);
+    setTimeout(() => s.cancel(), 30);
+    assert.equal((await s.run()).state, 'cancelled');
+  } finally {
+    browser.dispose();
+    fake.cleanup();
+  }
+});

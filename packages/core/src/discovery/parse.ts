@@ -23,6 +23,11 @@ export function normalizeServiceName(name: string): string {
   return name.replace(RENAME_RE, '');
 }
 
+/** Conflict number of a raw instance name; the highest one is the live advertisement. */
+export function renameRank(name: string): number {
+  return Number(name.match(RENAME_RE)?.[1] ?? 0);
+}
+
 /**
  * Parse `adb mdns services`. Ignores the header and the legacy `_adb._tcp` service.
  * When a device appears both as "name" and "name (N)", the highest N is the live advertisement.
@@ -35,7 +40,7 @@ export function parseMdns(text: string): MdnsService[] {
     const ep = parseEndpoint(m[3]);
     if (!ep) continue;
     const raw = m[1].trim();
-    const rank = Number(raw.match(RENAME_RE)?.[1] ?? 0);
+    const rank = renameRank(raw);
     const s: MdnsService = { name: normalizeServiceName(raw), type: m[2] as MdnsServiceType, endpoint: m[3], host: ep.host, port: ep.port };
     const key = `${s.type}|${s.name}`;
     const prev = best.get(key);

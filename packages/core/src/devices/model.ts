@@ -117,16 +117,24 @@ export function buildDeviceEntries(
   return entries.sort((a, b) => Number(b.preferred) - Number(a.preferred) || order[a.status] - order[b.status] || a.name.localeCompare(b.name));
 }
 
+/** Quote for pasting into a shell. Serials can hold spaces and parentheses ("adb-X (2)._adb-tls-connect._tcp"). */
+function shellQuote(s: string, platform: NodeJS.Platform): string {
+  if (/^[\w.:%-]+$/.test(s)) return s;
+  return platform === 'win32' ? `"${s.replace(/"/g, '')}"` : `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
 /** Copyable commands for advanced users. */
-export function adbCommandsFor(e: DeviceEntry): { label: string; command: string }[] {
+export function adbCommandsFor(e: DeviceEntry, platform: NodeJS.Platform = process.platform): { label: string; command: string }[] {
   const out: { label: string; command: string }[] = [];
-  const target = e.serial ?? e.endpoint;
-  if (e.endpoint && e.transport === 'wifi') out.push({ label: 'Connect', command: `adb connect ${e.endpoint}` });
+  const q = (s: string) => shellQuote(s, platform);
+  const id = e.serial ?? e.endpoint;
+  const target = id && q(id);
+  if (e.endpoint && e.transport === 'wifi') out.push({ label: 'Connect', command: `adb connect ${q(e.endpoint)}` });
   if (target) {
     out.push({ label: 'Shell', command: `adb -s ${target} shell` });
     out.push({ label: 'Logcat', command: `adb -s ${target} logcat` });
     out.push({ label: 'Install APK', command: `adb -s ${target} install -r app.apk` });
   }
-  if (e.serial && e.transport === 'wifi') out.push({ label: 'Disconnect', command: `adb disconnect ${e.serial}` });
+  if (e.serial && e.transport === 'wifi') out.push({ label: 'Disconnect', command: `adb disconnect ${q(e.serial)}` });
   return out;
 }

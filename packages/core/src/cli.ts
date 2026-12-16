@@ -2,7 +2,6 @@
 /**
  * adb-connect helper CLI. Every stdout line is one JSON object (JSON Lines), so it can serve as an
  * IPC helper for other tools; human-readable output (QR code, hints) goes to stderr.
- * See docs/IPC.md for the protocol.
  */
 import { AdbClient } from './adb/client';
 import { AdbError } from './adb/runner';
@@ -19,6 +18,9 @@ function emit(obj: Record<string, unknown>) {
   process.stdout.write(JSON.stringify({ v: PROTOCOL, ...obj }) + '\n');
 }
 
+/** Flags that never take a value, so `--verbose devices` does not swallow the command. */
+const BOOLEAN_FLAGS = new Set(['verbose', 'help']);
+
 function parseArgs(argv: string[]) {
   const flags: Record<string, string | boolean> = {};
   const positional: string[] = [];
@@ -27,7 +29,7 @@ function parseArgs(argv: string[]) {
     if (a.startsWith('--')) {
       const [k, v] = a.slice(2).split('=', 2);
       if (v !== undefined) flags[k] = v;
-      else if (argv[i + 1] && !argv[i + 1].startsWith('--')) flags[k] = argv[++i];
+      else if (!BOOLEAN_FLAGS.has(k) && argv[i + 1] && !argv[i + 1].startsWith('--')) flags[k] = argv[++i];
       else flags[k] = true;
     } else positional.push(a);
   }

@@ -1,9 +1,17 @@
 import { spawn, ChildProcessWithoutNullStreams } from 'child_process';
 import net from 'net';
-import { MdnsService, MdnsServiceType, serviceKey } from './parse';
+import { MdnsService, MdnsServiceType, normalizeServiceName, renameRank, serviceKey } from './parse';
 import { Logger, nullLogger } from '../log';
 
 const TYPES: Record<MdnsServiceType, string> = { connect: '_adb-tls-connect._tcp', pairing: '_adb-tls-pairing._tcp' };
+
+/** One advertised instance on one network interface; `service` is set once it is resolved. */
+interface Instance {
+  type: MdnsServiceType;
+  /** Name as advertised, possibly with a conflict suffix: "adb-XXX-yyy (2)". */
+  rawName: string;
+  service?: MdnsService;
+}
 
 /**
  * Event-driven discovery through the operating system's mDNS resolver, used next to `adb mdns services`.
@@ -16,7 +24,7 @@ const TYPES: Record<MdnsServiceType, string> = { connect: '_adb-tls-connect._tcp
  */
 export class SystemMdns {
   private procs: ChildProcessWithoutNullStreams[] = [];
-  private services = new Map<string, MdnsService>();
+  private instances = new Map<string, Instance>();
   private running = false;
   private readonly logger: Logger;
 
@@ -32,7 +40,14 @@ export class SystemMdns {
   }
 
   get list(): MdnsService[] {
-    return [...this.services.values()];
+    const best = new Map<string, Instance>();
+    for (const i of this.instances.values()) {
+      if (!i.service) continue;
+      const key = `${i.type}|${i.service.name}`;
+      const prev = best.get(key);
+      if (!prev || renameRank(i.rawName) > renameRank(prev.rawName)) best.set(key, i);
+    }
+    return [...best.values()].map(i => i.service!);
   }
 
   start(): void {
@@ -48,7 +63,7 @@ export class SystemMdns {
     this.running = false;
     for (const p of this.procs) p.kill();
     this.procs = [];
-    this.services.clear();
+    this.instances.clear();
   }
 
   private spawnTool(cmd: string, args: string[]): ChildProcessWithoutNullStreams | undefined {
@@ -73,12 +88,21 @@ export class SystemMdns {
     });
   }
 
-  private set(s: MdnsService | undefined, removeKeyPrefix?: string) {
-    if (removeKeyPrefix) {
-      for (const k of [...this.services.keys()]) if (k.startsWith(removeKeyPrefix)) this.services.delete(k);
-    }
-    if (s) this.services.set(`${s.type}|${s.name}|`, s);
+  /** Register an instance, keeping the last resolved address until the new one is known. */
+  private add(key: string, type: MdnsServiceType, rawName: string): Instance {
+    const inst: Instance = { type, rawName, service: this.instances.get(key)?.service };
+    this.instances.set(key, inst);
+    return inst;
+  }
+
+  private resolved(inst: Instance, host: string, port: number) {
+    inst.service = { name: normalizeServiceName(inst.rawName), type: inst.type, endpoint: `${host}:${port}`, host, port };
+    this.logger.log('debug', 'System mDNS resolved', { type: inst.type, name: inst.rawName, endpoint: inst.service.endpoint });
     this.onChange();
+  }
+
+  private remove(key: string) {
+    if (this.instances.delete(key)) this.onChange();
   }
 
   // ---- macOS (mDNSResponder) ----
@@ -88,14 +112,14 @@ export class SystemMdns {
     if (!p) return;
     this.procs.push(p);
     // "18:10:19.983  Add        3  14 local.               _adb-tls-connect._tcp. adb-67d277cf-nR0Tpv"
-    const re = /^\S+\s+(Add|Rmv)\s+\d+\s+\d+\s+\S+\s+_adb-tls-(?:connect|pairing)\._tcp\.\s+(.+)$/;
+    const re = /^\S+\s+(Add|Rmv)\s+\d+\s+(\d+)\s+\S+\s+_adb-tls-(?:connect|pairing)\._tcp\.\s+(.+)$/;
     this.lines(p, line => {
       const m = line.match(re);
-      if (!m) return;
-      // mDNS conflict renames ("name (2)") happen when a stale cached record of the same device exists.
-      const name = m[2].trim().replace(/ \(\d+\)$/, '');
-      if (m[1] === 'Rmv') this.set(undefined, `${type}|${name}|`);
-      else void this.resolveDnsSd(type, name);
+      if (!m || !this.running) return;
+      const name = m[3].trim();
+      const key = `${type}|${m[2]}|${name}`;
+      if (m[1] === 'Rmv') this.remove(key);
+      else void this.resolveDnsSd(key, this.add(key, type, name));
     });
   }
 
@@ -113,17 +137,14 @@ export class SystemMdns {
     });
   }
 
-  private async resolveDnsSd(type: MdnsServiceType, name: string) {
-    // Resolve the newest instance first (the renamed one), falling back to the base name.
-    const srv = await this.dnsSdOnce(['-L', `${name} (2)`, TYPES[type], 'local.'], /can be reached at (\S+?)\.?:(\d+)/, 1_500)
-      ?? await this.dnsSdOnce(['-L', name, TYPES[type], 'local.'], /can be reached at (\S+?)\.?:(\d+)/);
-    if (!srv || !this.running) return;
+  private async resolveDnsSd(key: string, inst: Instance) {
+    // Removed, re-added or stopped while resolving: the answer is stale.
+    const current = () => this.instances.get(key) === inst;
+    const srv = await this.dnsSdOnce(['-L', inst.rawName, TYPES[inst.type], 'local.'], /can be reached at (\S+?)\.?:(\d+)/);
+    if (!srv || !current()) return;
     const [, host, port] = srv;
     const addr = net.isIP(host) ? host : (await this.dnsSdOnce(['-G', 'v4', host], /\s(\d+\.\d+\.\d+\.\d+)\s/))?.[1];
-    if (!addr || !this.running) return;
-    const endpoint = `${addr}:${port}`;
-    this.logger.log('debug', 'System mDNS resolved', { type, name, endpoint });
-    this.set({ name, type, endpoint, host: addr, port: Number(port) }, `${type}|${name}|`);
+    if (addr && current()) this.resolved(inst, addr, Number(port));
   }
 
   // ---- Linux (Avahi) ----
@@ -135,10 +156,11 @@ export class SystemMdns {
     // "=;wlan0;IPv4;adb-XXX-yyy;_adb-tls-connect._tcp;local;Android.local;192.168.1.10;37123;"
     this.lines(p, line => {
       const f = line.split(';');
-      if (f[0] === '-' && f.length >= 4) this.set(undefined, `${type}|${f[3]}|`);
-      if (f[0] !== '=' || f[2] !== 'IPv4' || f.length < 9 || !net.isIP(f[7])) return;
+      if (f[2] !== 'IPv4' || f.length < 4 || !this.running) return;
       const name = f[3].replace(/\\(\d{3})/g, (_, d) => String.fromCharCode(Number(d)));
-      this.set({ name, type, endpoint: `${f[7]}:${f[8]}`, host: f[7], port: Number(f[8]) }, `${type}|${name}|`);
+      const key = `${type}|${f[1]}|${name}`;
+      if (f[0] === '-') this.remove(key);
+      else if (f[0] === '=' && f.length >= 9 && net.isIP(f[7])) this.resolved(this.add(key, type, name), f[7], Number(f[8]));
     });
   }
 }

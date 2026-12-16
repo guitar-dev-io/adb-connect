@@ -79,7 +79,13 @@ export async function connectAfterPair(
 
   let device = findDevice(await client.devices({ signal: opts.signal }).catch(() => []));
   if (!device) {
-    const r = await client.connect(service.endpoint, { signal: opts.signal });
+    let r: { ok: boolean; message: string };
+    try {
+      r = await client.connect(service.endpoint, { signal: opts.signal });
+    } catch (e) {
+      if (isCancel(e)) return { state: 'cancelled', message: 'Cancelled after pairing', guid: paired.guid };
+      r = { ok: false, message: (e as Error).message }; // pairing itself succeeded; keep that result
+    }
     if (!r.ok) {
       return { state: 'paired', guid: paired.guid, endpoint: service.endpoint, message: `Paired, but connecting failed: ${r.message}` };
     }
@@ -160,7 +166,9 @@ export class QrPairingSession extends EventEmitter {
     if (!this.client.info.wirelessPairing) {
       return finish({ state: 'failed', message: 'QR pairing needs Android SDK Platform-Tools 31 or newer.' });
     }
-    if (!(await this.client.mdnsAvailable({ signal }).catch(() => false))) {
+    const mdnsAvailable = await this.client.mdnsAvailable({ signal }).catch(() => false);
+    if (signal.aborted) return finish({ state: 'cancelled', message: 'QR pairing cancelled' });
+    if (!mdnsAvailable) {
       return finish({ state: 'failed', message: 'The adb server mDNS backend is unavailable, so QR pairing cannot discover the phone. Use the pairing code instead.' });
     }
 

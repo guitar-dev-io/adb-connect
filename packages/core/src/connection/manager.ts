@@ -18,6 +18,8 @@ export interface ConnectionManagerOptions {
   maxAttempts?: number;
   /** First retry delay after a drop; doubles per attempt. Default 2s. */
   retryDelayMs?: number;
+  /** How long a device that was stuck offline may take to come up after reconnecting. Default 5s. */
+  verifyTimeoutMs?: number;
 }
 
 export interface ConnectionManagerEvents {
@@ -48,6 +50,7 @@ export interface ConnectOutcome {
  *  - only to a device that is currently advertising its connect service (Wireless debugging on),
  *    which also follows IP/port changes; a remembered endpoint is only tried blind when the
  *    adb mDNS backend is unavailable;
+ *  - a transport stuck "offline" is dropped first, because adb answers "already connected" for it;
  *  - one in-flight attempt per device, bounded retries with backoff.
  */
 export class ConnectionManager extends EventEmitter {
@@ -60,6 +63,7 @@ export class ConnectionManager extends EventEmitter {
   private readonly logger: Logger;
   private readonly maxAttempts: number;
   private readonly retryDelay: number;
+  private readonly verifyTimeout: number;
   private autoReconnect: boolean;
   private lastAdbDevices: Device[] = [];
 
@@ -78,6 +82,7 @@ export class ConnectionManager extends EventEmitter {
     this.logger = opts.logger ?? nullLogger;
     this.maxAttempts = opts.maxAttempts ?? 3;
     this.retryDelay = opts.retryDelayMs ?? 2_000;
+    this.verifyTimeout = opts.verifyTimeoutMs ?? 5_000;
     this.autoReconnect = opts.autoReconnect;
     tracker.on('devices', this.onDevices);
     browser.on('added', this.onAdded);
@@ -118,7 +123,12 @@ export class ConnectionManager extends EventEmitter {
   /** Manual "Connect by IP:Port" (or connect to a discovered service). Remembers the device on success. */
   async connectEndpoint(endpoint: string, opts: { name?: string; guid?: string } = {}): Promise<ConnectOutcome> {
     if (!validEndpoint(endpoint)) return { ok: false, message: 'Invalid host:port' };
-    const r = await this.client.connect(endpoint);
+    let r: { ok: boolean; message: string };
+    try {
+      r = await this.client.connect(endpoint);
+    } catch (e) {
+      return { ok: false, message: (e as Error).message }; // e.g. timeout on an unreachable address
+    }
     if (!r.ok) return { ok: false, message: r.message };
     const device = await this.remember(endpoint, opts);
     return { ok: true, message: r.message, device };
@@ -147,7 +157,11 @@ export class ConnectionManager extends EventEmitter {
       this.cancelRetry(k.id);
       await this.update(k.id, { userDisconnected: true });
     }
-    return this.client.disconnect(serial);
+    try {
+      return await this.client.disconnect(serial);
+    } catch (e) {
+      return { ok: false, message: (e as Error).message };
+    }
   }
 
   async forget(id: string): Promise<void> {
@@ -208,7 +222,16 @@ export class ConnectionManager extends EventEmitter {
 
     this.setReconnecting(+1);
     try {
+      const wasOffline = await this.dropOffline(k, endpoint);
+      // The user may have disconnected or forgotten the device meanwhile.
+      const current = this.devices.find(d => d.id === id);
+      if (!current || current.userDisconnected || (reason !== 'manual' && !this.eligible(current))) {
+        return { ok: false, message: 'Reconnect cancelled', device: current };
+      }
       const r = await this.client.connect(endpoint);
+      if (r.ok && wasOffline && !(await this.comesOnline(k, endpoint))) {
+        return this.recordFailure(k, `${k.name} is still offline after reconnecting`, reason);
+      }
       if (r.ok) {
         this.failures.delete(id);
         const updated = await this.update(id, { lastEndpoint: endpoint, lastConnectedAt: Date.now() });
@@ -220,6 +243,32 @@ export class ConnectionManager extends EventEmitter {
       return this.recordFailure(k, (e as Error).message, reason);
     } finally {
       this.setReconnecting(-1);
+    }
+  }
+
+  private transportsOf(k: KnownDevice, endpoint: string, list: Device[]): Device[] {
+    return list.filter(d => d.transport === 'wifi' && (d.endpoint === endpoint || this.match(d)?.id === k.id));
+  }
+
+  /** Remove this device's dead transports so `adb connect` opens a new one. Returns whether there were any. */
+  private async dropOffline(k: KnownDevice, endpoint: string): Promise<boolean> {
+    const list = await this.client.devices().catch(() => this.tracker.devices);
+    const offline = this.transportsOf(k, endpoint, list).filter(d => d.state === 'offline');
+    for (const d of offline) {
+      this.logger.log('info', 'Dropping offline transport', { device: k.name, serial: d.serial });
+      await this.client.disconnect(d.serial);
+    }
+    return offline.length > 0;
+  }
+
+  /** `adb connect` can succeed while the transport stays offline; wait for a usable state. */
+  private async comesOnline(k: KnownDevice, endpoint: string): Promise<boolean> {
+    const end = Date.now() + this.verifyTimeout;
+    for (;;) {
+      const list = await this.client.devices().catch(() => [] as Device[]);
+      if (this.transportsOf(k, endpoint, list).some(d => d.state === 'device')) return true;
+      if (Date.now() >= end) return false;
+      await new Promise(r => setTimeout(r, 250));
     }
   }
 
@@ -291,9 +340,13 @@ export class ConnectionManager extends EventEmitter {
     const serialNo = live && live.state === 'device'
       ? await this.client.getProp(live.serial, 'ro.serialno').catch(() => undefined)
       : undefined;
-    const name = opts.name ?? live?.model ?? endpoint;
-    const existing = this.devices.find(d =>
-      (guid && d.guid === guid) || (serialNo && d.serialNo === serialNo) || d.lastEndpoint === endpoint);
+    // Addresses get reused (DHCP, fixed port 5555): an endpoint only identifies a device when nothing contradicts it.
+    const conflicts = (d: KnownDevice) =>
+      !!(guid && d.guid && d.guid !== guid) || !!(serialNo && d.serialNo && d.serialNo !== serialNo);
+    const existing =
+      this.devices.find(d => (guid && d.guid === guid) || (serialNo && d.serialNo === serialNo)) ??
+      this.devices.find(d => d.lastEndpoint === endpoint && !conflicts(d));
+    const name = opts.name ?? live?.model ?? existing?.name ?? endpoint;
     const now = Date.now();
     const next: KnownDevice = {
       id: existing?.id ?? guid ?? serialNo ?? endpoint,
@@ -307,7 +360,9 @@ export class ConnectionManager extends EventEmitter {
       userDisconnected: false,
     };
     this.failures.delete(next.id);
-    this.devices = existing ? this.devices.map(d => (d.id === existing.id ? next : d)) : [...this.devices, next];
+    // The address now belongs to this device; drop it from any other that used to have it.
+    const others = this.devices.map(d => (d.id !== next.id && d.lastEndpoint === endpoint ? { ...d, lastEndpoint: undefined } : d));
+    this.devices = existing ? others.map(d => (d.id === existing.id ? next : d)) : [...others, next];
     await this.persist();
     return next;
   }

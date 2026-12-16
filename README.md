@@ -24,7 +24,7 @@ Supported IDEs
 Development workflow
 1. `npm install` at the repo root (npm workspaces)
 2. `npm run build` — builds core, then the extension
-3. `npm test` — core parser/validation/engine tests
+3. `npm test` — core parser/validation/engine tests, then the extension typecheck and unit tests
 4. Open the repo in VS Code and run the extension in an Extension Development Host
    (extension path `extensions/vscode`)
 

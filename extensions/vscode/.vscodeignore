@@ -1,6 +1,9 @@
 **
 !dist/extension.js
-!media/**
+!media/*.css
+!media/*.js
+!media/*.png
+!media/*.svg
 !package.json
 !README.md
 !CHANGELOG.md

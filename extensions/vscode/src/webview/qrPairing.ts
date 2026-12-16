@@ -35,6 +35,10 @@ export class QrPairingPanel implements vscode.Disposable {
     void QrPairingPanel.current.start();
   }
 
+  static close() {
+    QrPairingPanel.current?.panel.dispose();
+  }
+
   private constructor(
     private readonly panel: vscode.WebviewPanel,
     extensionUri: vscode.Uri,
@@ -81,6 +85,7 @@ export class QrPairingPanel implements vscode.Disposable {
     const session = this.engine.createQrSession({ scanTimeoutMs: SCAN_TIMEOUT_MS });
     this.session = session;
     const svg = await renderQrSvg(session.payload);
+    if (this.session !== session) return; // closed or superseded while rendering
     this.post({ type: 'qr', svg, expiresAt: Date.now() + SCAN_TIMEOUT_MS });
     session.on('update', (u: PairingUpdate) => {
       if (this.session === session) this.post({ type: 'update', update: { state: u.state, message: u.message, endpoint: u.endpoint, device: u.device ? { model: u.device.model, serial: u.device.serial } : undefined } });

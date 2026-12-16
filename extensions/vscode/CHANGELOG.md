@@ -5,6 +5,30 @@ All notable changes to the ADB Connect VS Code extension are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4]
+
+### Added
+
+- A notification with a **Reconnect** button when automatic reconnection gives up on a device.
+
+### Fixed
+
+- Changing the adb path while the extension is starting no longer leaves a second adb
+  tracking process running, and an open QR pairing view is closed instead of using the old adb.
+- Connect and disconnect timeouts are now reported like any other failure.
+- A phone that takes over another phone's IP address and port is no longer mixed up with it.
+- If connecting times out after a successful pairing, the result is "paired", not "failed".
+- Cancelling QR pairing right after opening it no longer reports an mDNS error.
+- **Reconnect** now explains why nothing happened when you disconnected every remembered device.
+- A wireless device stuck in the `offline` state is now really reconnected, instead of being
+  reported as connected.
+- Copied adb commands quote serials that contain spaces or parentheses.
+
+### Changed
+
+- Faster discovery through the macOS system resolver, and removed devices no longer linger
+  in the list (macOS and Linux).
+
 ## [0.2.3]
 
 ### Changed
@@ -59,6 +83,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Windsurf, and other VS Code-based IDEs (`npm run -w extensions/vscode package` and the
   `package:ovsx` script).
 
+[0.2.4]: https://github.com/guitar-dev-io/adb-connect/releases/tag/v0.2.4
 [0.2.3]: https://github.com/guitar-dev-io/adb-connect/releases/tag/v0.2.3
 [0.2.2]: https://github.com/guitar-dev-io/adb-connect/releases/tag/v0.2.2
 [0.2.1]: https://github.com/guitar-dev-io/adb-connect/releases/tag/v0.2.1

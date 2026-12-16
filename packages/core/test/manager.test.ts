@@ -17,7 +17,7 @@ function setup(fake: Fake, devices: KnownDevice[], autoReconnect = true) {
   const tracker = new DeviceTracker(fake.runner, { minBackoffMs: 50 });
   const browser = new MdnsBrowser(fake.client, { intervalMs: 20, systemResolver: false });
   const store = new MemoryKnownDeviceStore(devices);
-  const mgr = new ConnectionManager(fake.client, tracker, browser, store, { autoReconnect, retryDelayMs: 30, maxAttempts: 3 });
+  const mgr = new ConnectionManager(fake.client, tracker, browser, store, { autoReconnect, retryDelayMs: 30, maxAttempts: 3, verifyTimeoutMs: 100 });
   return {
     tracker, browser, store, mgr,
     dispose: () => { mgr.dispose(); browser.dispose(); tracker.stop(); },
@@ -221,4 +221,104 @@ test('sanitizeKnownDevices drops malformed persisted data', () => {
   assert.equal(out[0].autoReconnect, true);
   assert.equal(out[1].autoReconnect, false);
   assert.equal(out[1].lastEndpoint, undefined);
+});
+
+test('connect and disconnect report adb errors as a failed outcome instead of throwing', async () => {
+  const fake = makeFake();
+  const t = setup(fake, []);
+  try {
+    const boom = async () => { throw new Error('adb timed out'); };
+    fake.client.connect = boom;
+    fake.client.disconnect = boom;
+    assert.deepEqual(await t.mgr.connectEndpoint('10.0.0.1:5555'), { ok: false, message: 'adb timed out' });
+    assert.deepEqual(await t.mgr.disconnect('10.0.0.1:5555'), { ok: false, message: 'adb timed out' });
+  } finally {
+    t.dispose();
+    fake.cleanup();
+  }
+});
+
+test('a different phone on a reused address is remembered separately', async () => {
+  const ep = '192.168.1.10:5555';
+  const fake = makeFake({ connect: { [ep]: `${ep} device model:Pixel_8` } });
+  const t = setup(fake, [known({ lastEndpoint: ep })]);
+  try {
+    const r = await t.mgr.connectEndpoint(ep, { guid: 'adb-OTHER-xyz' });
+    assert.equal(r.device?.id, 'adb-OTHER-xyz');
+    assert.equal(t.mgr.known.length, 2);
+    assert.equal(t.mgr.known.find(k => k.id === GUID)?.name, 'Pixel 9 Pro');
+    assert.equal(t.mgr.known.find(k => k.id === GUID)?.lastEndpoint, undefined);
+    const live = (await fake.client.devices())[0];
+    assert.equal(t.mgr.match(live)?.id, 'adb-OTHER-xyz');
+  } finally {
+    t.dispose();
+    fake.cleanup();
+  }
+});
+
+test('copyable commands quote serials a shell would split', () => {
+  const serial = 'adb-X-y (2)._adb-tls-connect._tcp';
+  const [entry] = buildDeviceEntries([{ serial, state: 'device', model: 'Pixel', transport: 'wifi', attrs: {} }], [], [], () => undefined);
+  const shell = (p: NodeJS.Platform) => adbCommandsFor(entry, p).find(c => c.label === 'Shell')!.command;
+  assert.equal(shell('linux'), `adb -s '${serial}' shell`);
+  assert.equal(shell('win32'), `adb -s "${serial}" shell`);
+});
+
+const EP = '192.168.1.10:37123';
+const ONLINE = `${EP} device model:Pixel_9_Pro`;
+const OFFLINE = `${EP} offline`;
+
+test('a device that goes offline is dropped and reconnected', async () => {
+  const fake = makeFake({ devices: [ONLINE], mdns: [`${GUID}\t_adb-tls-connect._tcp\t${EP}`], connect: { [EP]: ONLINE } });
+  const t = setup(fake, [known()]);
+  try {
+    t.tracker.start();
+    await until(() => t.mgr.isConnected(t.mgr.known[0]), 3000, 'connected');
+    fake.set({ devices: [OFFLINE] });
+    await until(() => connects(fake).length === 1, 3000, 'reconnect');
+    await until(() => t.mgr.isConnected(t.mgr.known[0]), 3000, 'connected again');
+    assert.deepEqual(fake.calls().filter(c => c[0] === 'disconnect'), [['disconnect', EP]]);
+    assert.equal(t.mgr.known[0].userDisconnected, false, 'not treated as a manual disconnect');
+  } finally {
+    t.dispose();
+    fake.cleanup();
+  }
+});
+
+test('a device that stays offline is retried a bounded number of times, then gave-up fires once', async () => {
+  const fake = makeFake({ devices: [ONLINE], mdns: [`${GUID}\t_adb-tls-connect._tcp\t${EP}`], connect: { [EP]: OFFLINE } });
+  const t = setup(fake, [known()]);
+  const gaveUp: string[] = [];
+  t.mgr.on('gave-up', (_k, msg) => gaveUp.push(msg));
+  try {
+    t.tracker.start();
+    await until(() => t.mgr.isConnected(t.mgr.known[0]), 3000, 'connected');
+    fake.set({ devices: [OFFLINE] });
+    await until(() => gaveUp.length > 0, 8000, 'gave-up');
+    await sleep(500);
+    assert.equal(connects(fake).length, 3);
+    assert.equal(gaveUp.length, 1);
+    assert.match(gaveUp[0], /still offline/);
+  } finally {
+    t.dispose();
+    fake.cleanup();
+  }
+});
+
+test('disconnecting by hand while an offline device is being recovered wins', async () => {
+  const fake = makeFake({ devices: [OFFLINE], mdns: [`${GUID}\t_adb-tls-connect._tcp\t${EP}`], connect: { [EP]: ONLINE } });
+  const t = setup(fake, [known()]);
+  try {
+    const original = fake.client.disconnect.bind(fake.client);
+    let first = true;
+    fake.client.disconnect = async s => {
+      if (first) { first = false; await t.mgr.disconnect(EP); }
+      return original(s);
+    };
+    assert.equal((await t.mgr.reconnect(GUID, 'dropped')).ok, false);
+    assert.equal(connects(fake).length, 0);
+  } finally {
+    t.dispose();
+    fake.cleanup();
+  }
 });

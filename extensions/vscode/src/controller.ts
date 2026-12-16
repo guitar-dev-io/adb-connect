@@ -14,6 +14,8 @@ type PickItem<T> = vscode.QuickPickItem & { run?: () => unknown; value?: T };
 
 export class Controller implements vscode.Disposable {
   private engine?: AdbEngine;
+  /** Bumped per engine (re)creation and on dispose, so a superseded async creation can be discarded. */
+  private generation = 0;
   private settings: Settings = readSettings();
   private readonly status = new StatusBar();
   private readonly log: vscode.LogOutputChannel;
@@ -34,8 +36,9 @@ export class Controller implements vscode.Disposable {
 
   async start(): Promise<void> {
     this.render('starting');
-    await this.createEngine();
+    // Subscribe first: the adb path may be changed while the engine is still starting.
     this.disposables.push(vscode.workspace.onDidChangeConfiguration(e => this.onConfigChanged(e)));
+    await this.createEngine();
     if (this.engine && this.settings.autoReconnect && this.settings.reconnectOnStartup) {
       void this.withActivity(() => this.engine!.connections.reconnectAll('startup')).then(rs => {
         const ok = rs.filter(r => r.ok).length;
@@ -45,7 +48,10 @@ export class Controller implements vscode.Disposable {
   }
 
   private async createEngine() {
+    const generation = ++this.generation;
     this.disposeEngine();
+    this.startError = undefined;
+    this.render();
     const logger = channelLogger(this.log, () => this.settings.debugLogging);
     try {
       const engine = await AdbEngine.create({
@@ -54,15 +60,18 @@ export class Controller implements vscode.Disposable {
         autoReconnect: this.settings.autoReconnect,
         logger,
       });
+      if (generation !== this.generation) {
+        engine.dispose();
+        return;
+      }
       this.engine = engine;
-      this.startError = undefined;
       const info = engine.client.info;
       this.log.info(`Using adb ${info.version.adb} (platform-tools ${info.version.platformTools ?? 'unknown'}) at ${info.location.path} [${info.location.source}]`);
       if (!info.wirelessPairing) {
         this.log.warn('This adb is too old for wireless pairing (needs platform-tools 31+). Connect by IP still works.');
       }
       const onChange = () => this.scheduleRender();
-      const onGaveUp = (k: { name: string }, msg: string) => this.log.warn(`Stopped reconnecting ${k.name} after repeated failures: ${msg}`);
+      const onGaveUp = (k: { id: string; name: string }, msg: string) => void this.notifyGaveUp(k, msg);
       engine.tracker.on('devices', onChange).on('lost', onChange);
       engine.browser.on('services', onChange);
       engine.connections.on('known', onChange).on('activity', onChange).on('gave-up', onGaveUp);
@@ -74,6 +83,7 @@ export class Controller implements vscode.Disposable {
       engine.start();
       this.applyDiscovery();
     } catch (e) {
+      if (generation !== this.generation) return;
       this.engine = undefined;
       this.startError = (e as Error).message;
       this.log.error(this.startError);
@@ -83,6 +93,7 @@ export class Controller implements vscode.Disposable {
   }
 
   private disposeEngine() {
+    QrPairingPanel.close(); // its session is bound to the old engine
     this.discoverLease?.dispose();
     this.discoverLease = undefined;
     for (const d of this.engineDisposables) d();
@@ -114,6 +125,7 @@ export class Controller implements vscode.Disposable {
   }
 
   dispose() {
+    this.generation++;
     clearTimeout(this.refreshTimer);
     this.disposeEngine();
     while (this.disposables.length) this.disposables.pop()?.dispose();
@@ -329,6 +341,12 @@ export class Controller implements vscode.Disposable {
       return;
     }
     const rs = await this.withActivity(() => engine.connections.reconnectAll('manual'));
+    if (!rs.length) {
+      // Reconnect skips devices the user disconnected on purpose; say so instead of doing nothing.
+      const pick = await vscode.window.showInformationMessage('All remembered devices were disconnected by you. Pick one to connect it again.', 'Connect Device');
+      if (pick) await this.connect();
+      return;
+    }
     const ok = rs.filter(r => r.ok);
     const failed = rs.filter(r => !r.ok);
     if (failed.length) {
@@ -532,6 +550,17 @@ export class Controller implements vscode.Disposable {
 
   showLogs() {
     this.log.show(true);
+  }
+
+  /** Automatic reconnection stopped: tell the user and offer to try again. */
+  private async notifyGaveUp(k: { id: string; name: string }, detail: string) {
+    this.log.warn(`Stopped reconnecting ${k.name} after repeated failures: ${detail}`);
+    const pick = await vscode.window.showWarningMessage(
+      `Lost connection to ${k.name} and could not reconnect automatically. Check that Wireless debugging is on and the phone is on this network.`,
+      'Reconnect', 'View Logs',
+    );
+    if (pick === 'Reconnect') await this.deviceOp('reconnect', k.id);
+    if (pick === 'View Logs') this.showLogs();
   }
 
   private reportFailure(title: string, detail: string) {

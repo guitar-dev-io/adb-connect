@@ -9,7 +9,7 @@
   ],
   "scripts": {
     "build": "npm run -w packages/core build && npm run -w extensions/vscode build",
-    "test": "npm run -w packages/core test",
+    "test": "npm run -w packages/core test && npm run -w extensions/vscode test",
     "bootstrap": "npm install"
   }
 }
